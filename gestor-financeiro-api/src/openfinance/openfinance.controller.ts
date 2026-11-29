@@ -124,6 +124,19 @@ export class VincularDto {
 }
 
 /** "Este lançamento que eu já tinha é o que o banco mandou." */
+/** "Este débito é aquele pagamento de fatura." */
+export class VincularPagamentoDto {
+  @IsString()
+  @IsNotEmpty()
+  @Matches(/^[0-9a-fA-F-]{36}$/, { message: 'paymentId inválido.' })
+  paymentId: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(128)
+  providerTxId: string;
+}
+
 export class VincularLancamentoDto {
   @IsString()
   @IsNotEmpty()
@@ -222,6 +235,18 @@ export class OpenFinanceController {
   @Post('vincular-lancamento')
   vincularLancamento(@Req() req: any, @Body() dto: VincularLancamentoDto) {
     return this.openFinance.vincularLancamento(req.user.id, dto.transactionId, dto.providerTxId);
+  }
+
+  /**
+   * Liga o débito do extrato ao PAGAMENTO DE FATURA que já existe.
+   *
+   * O mesmo pagamento aparece nos dois extratos quando os dois bancos
+   * estão ligados. Sem isto, o débito entra como despesa comum e o mês
+   * conta o pagamento duas vezes — uma como quitação, outra como gasto.
+   */
+  @Post('vincular-pagamento')
+  vincularPagamento(@Req() req: any, @Body() dto: VincularPagamentoDto) {
+    return this.openFinance.vincularPagamento(req.user.id, dto.paymentId, dto.providerTxId);
   }
 
   /** Liga um recurso de lá a uma conta/cartão daqui. `destinoId` nulo solta. */

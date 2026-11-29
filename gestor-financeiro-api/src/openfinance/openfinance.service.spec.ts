@@ -86,6 +86,9 @@ describe('OpenFinance', () => {
         update: jest.fn(),
         updateMany: jest.fn(),
       },
+      invoicePayment: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
       openFinanceRefusal: {
         findMany: jest.fn().mockResolvedValue([]),
         createMany: jest.fn().mockResolvedValue({ count: 0 }),
@@ -503,6 +506,123 @@ describe('OpenFinance', () => {
       const linhas = r.cartoes[0].lancamentos;
       expect(linhas.map((l: any) => l.providerTxId)).toEqual(['tx-1', 'tx-2']);
       expect(linhas[0].recusadoAntes).toBeUndefined();
+    });
+
+    /* O MESMO PAGAMENTO APARECE NOS DOIS EXTRATOS quando o cartao e a
+     * conta estao ligados: dentro da fatura, e como debito na conta que
+     * pagou. Sem reconhecer o segundo, o mes conta o pagamento duas vezes
+     * -- uma como quitacao, outra como gasto. */
+    describe('o debito que e pagamento de fatura', () => {
+      const pagamento = (over: any = {}) => ({
+        id: 'pg-1',
+        amount: 845.3,
+        paidAt: new Date('2026-12-07T00:00:00.000Z'),
+        bankAccountId: 'conta-1',
+        providerTxIdConta: null,
+        invoice: { referenceMonth: new Date('2026-11-01T00:00:00.000Z') },
+        ...over,
+      });
+      const debito = (over: any = {}) => ({
+        providerTxId: 'tx-deb', data: '2026-12-07', valor: 845.3,
+        tipo: 'EXPENSE', descricao: 'Banco Inter S.A.', faturada: true, ...over,
+      });
+
+      beforeEach(() => {
+        polp.contas.mockResolvedValue([{ providerAccountId: 'c-la', nome: '0001' }]);
+        polp.cartoes.mockResolvedValue([]);
+        prisma.bankAccount.findFirst.mockResolvedValue({ id: 'conta-1' });
+      });
+
+      it('o debito que casa vem marcado com o pagamento', async () => {
+        prisma.invoicePayment.findMany.mockResolvedValue([pagamento()]);
+        polp.transacoesDaConta.mockResolvedValue([debito()]);
+
+        const r = await service.paraImportar('u1', 'cx1');
+        const l = r.contas[0].lancamentos[0];
+
+        expect(l.pagamentoDaFatura).toMatchObject({ id: 'pg-1', mes: '2026-11', valor: 845.3 });
+      });
+
+      /* A margem existe porque o cartao registra na data do vencimento e a
+       * conta na data em que o dinheiro saiu. Tres dias: folgado para o fim
+       * de semana, estreito para nao alcancar o mes seguinte. */
+      it('tres dias de diferenca ainda casam; quatro, nao', async () => {
+        prisma.invoicePayment.findMany.mockResolvedValue([pagamento()]);
+        polp.transacoesDaConta.mockResolvedValue([
+          debito({ providerTxId: 'a', data: '2026-12-10' }),
+          debito({ providerTxId: 'b', data: '2026-12-11' }),
+        ]);
+
+        const r = await service.paraImportar('u1', 'cx1');
+        const porId: Record<string, any> = {};
+        r.contas[0].lancamentos.forEach((l: any) => { porId[l.providerTxId] = l; });
+
+        expect(porId['a'].pagamentoDaFatura).toBeDefined();
+        expect(porId['b'].pagamentoDaFatura).toBeUndefined();
+      });
+
+      it('valor diferente nao casa', async () => {
+        prisma.invoicePayment.findMany.mockResolvedValue([pagamento()]);
+        polp.transacoesDaConta.mockResolvedValue([debito({ valor: 845.31 })]);
+
+        const r = await service.paraImportar('u1', 'cx1');
+        expect(r.contas[0].lancamentos[0].pagamentoDaFatura).toBeUndefined();
+      });
+
+      it('conta diferente nao casa', async () => {
+        prisma.invoicePayment.findMany.mockResolvedValue([pagamento({ bankAccountId: 'outra' })]);
+        polp.transacoesDaConta.mockResolvedValue([debito()]);
+
+        const r = await service.paraImportar('u1', 'cx1');
+        expect(r.contas[0].lancamentos[0].pagamentoDaFatura).toBeUndefined();
+      });
+
+      /* Credito nao e pagamento de fatura: o dinheiro SAI da conta. */
+      it('entrada nunca casa com pagamento', async () => {
+        prisma.invoicePayment.findMany.mockResolvedValue([pagamento()]);
+        polp.transacoesDaConta.mockResolvedValue([debito({ tipo: 'INCOME' })]);
+
+        const r = await service.paraImportar('u1', 'cx1');
+        expect(r.contas[0].lancamentos[0].pagamentoDaFatura).toBeUndefined();
+      });
+
+      /* Um pagamento serve a UMA linha so: dois debitos iguais no mesmo dia
+       * nao podem apontar para o mesmo pagamento, ou a pessoa ligaria os
+       * dois e esconderia uma despesa de verdade. */
+      it('um pagamento nao casa com dois debitos', async () => {
+        prisma.invoicePayment.findMany.mockResolvedValue([pagamento()]);
+        polp.transacoesDaConta.mockResolvedValue([
+          debito({ providerTxId: 'a' }),
+          debito({ providerTxId: 'b' }),
+        ]);
+
+        const r = await service.paraImportar('u1', 'cx1');
+        const marcados = r.contas[0].lancamentos.filter((l: any) => l.pagamentoDaFatura);
+        expect(marcados).toHaveLength(1);
+      });
+
+      /* Ja ligado = ja tenho. Ele sai da lista pelo mesmo caminho do
+       * lancamento ja importado. */
+      it('o debito ja ligado nao volta a ser oferecido', async () => {
+        prisma.invoicePayment.findMany.mockResolvedValue([
+          pagamento({ providerTxIdConta: 'tx-deb' }),
+        ]);
+        polp.transacoesDaConta.mockResolvedValue([debito()]);
+
+        const r = await service.paraImportar('u1', 'cx1');
+        expect(r.contas[0].lancamentos).toHaveLength(0);
+      });
+
+      /* O saldo do banco ja chegava e era jogado fora. E ele que fecha a
+       * importacao de historico. */
+      it('o saldo que o banco manda atravessa para a tela', async () => {
+        prisma.invoicePayment.findMany.mockResolvedValue([]);
+        polp.contas.mockResolvedValue([{ providerAccountId: 'c-la', nome: '0001', saldo: 3412.8 }]);
+        polp.transacoesDaConta.mockResolvedValue([]);
+
+        const r = await service.paraImportar('u1', 'cx1');
+        expect(r.contas[0].saldo).toBe(3412.8);
+      });
     });
 
     /* A consulta voltar e o primeiro passo de volta para a trava. */

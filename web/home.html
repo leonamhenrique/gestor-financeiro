@@ -12911,6 +12911,10 @@
         fora.push({ titulo: nome + " · " + rotuloMes(parseMonthKey(chave)),
                     ehCartao: false, destinoId: c.bankAccountId,
                     connectionId: p.connectionId, mes: chave,
+                    /* O saldo que o BANCO diz. Viaja junto para a oferta
+                     * de acerto no fim da importação não precisar de uma
+                     * segunda ida ao provedor. */
+                    saldoDoBanco: c.saldo == null ? null : Number(c.saldo),
                     providerAccountId: c.providerAccountId, lancamentos: porMes[chave] });
       });
     });
@@ -13160,6 +13164,10 @@
                 * a sua própria decisão anterior, lembrada pelo servidor. */
                _contraparte: l.contraparte || "",
                _seuNome: !!l.seuNome,
+               /* O mesmo pagamento aparece nos dois extratos quando o
+                * cartão e a conta estão ligados. O servidor reconhece o
+                * débito; a tela OFERECE ligar. */
+               _pagamentoDaFatura: l.pagamentoDaFatura || null,
                /* A parcela importa para a entrada automática: compra
                 * parcelada cria série e projeta as que faltam, e isso é
                 * decisão grande demais para acontecer sem ninguém olhando. */
@@ -13699,6 +13707,23 @@
               ? '<button type="button" class="pill imp-mesmo" data-i="' + i + '">É o mesmo</button>'
               : "")
           : "") +
+        /* O DÉBITO QUE JÁ É UM PAGAMENTO.
+         *
+         * Sem esta saída, as opções eram duas e as duas ruins: importar, e
+         * o mês contar o pagamento duas vezes — uma como quitação da
+         * fatura, outra como despesa na conta —; ou deixar de fora, e a
+         * linha voltar amanhã. Mesma saída do "É o mesmo", pelo mesmo
+         * motivo.
+         *
+         * O app não liga sozinho: uma transferência do mesmo valor no
+         * mesmo dia é indistinguível daqui, e ligar errado esconderia uma
+         * despesa de verdade. */
+        (b._pagamentoDaFatura && !transferindo
+          ? '<span class="imp-tag">parece o pagamento da fatura de ' +
+            esc(rotuloMes(parseMonthKey(b._pagamentoDaFatura.mes)).toLowerCase()) + ", de " +
+            fmtDataBR(b._pagamentoDaFatura.data) + "</span>" +
+            '<button type="button" class="pill imp-pg-mesmo" data-i="' + i + '">É esse pagamento</button>'
+          : "") +
         (l.pagamento
           ? '<span class="imp-tag">pagamento da fatura' +
             (faturaQuitadaPor() ? " de " + esc(rotuloMes(parseMonthKey(faturaQuitadaPor())).toLowerCase()) : "") +
@@ -13991,6 +14016,28 @@
    * O app nunca faz isto sozinho: a candidata é proposta, e o vínculo só
    * acontece neste toque. */
   document.getElementById("imp-lista").addEventListener("click", async function (e) {
+    var pg = e.target.closest(".imp-pg-mesmo");
+    if (pg) {
+      var ip = Number(pg.getAttribute("data-i"));
+      var lp = imp.linhas[ip];
+      if (!lp || !lp.base._pagamentoDaFatura || !lp.base.fitid) return;
+      var okPg = await comServidor("ligar este débito ao pagamento da fatura", async function () {
+        await api("/openfinance/vincular-pagamento", {
+          paymentId: lp.base._pagamentoDaFatura.id,
+          providerTxId: lp.base.fitid
+        });
+      });
+      if (!okPg) return;
+      /* Daqui para a frente ela é "já existe": o dinheiro já saiu da conta
+       * quando o pagamento foi registrado, e importar de novo seria tirá-lo
+       * duas vezes. */
+      lp.repetida = true;
+      lp.candidata = null;
+      lp.marcada = false;
+      lp.base._pagamentoDaFatura = null;
+      pintarImportacao();
+      return;
+    }
     var b = e.target.closest(".imp-mesmo");
     if (!b) return;
     var i = Number(b.getAttribute("data-i"));
@@ -14337,6 +14384,53 @@
       });
   }
 
+  /**
+   * "O banco diz que o seu saldo é X. Acertar?"
+   *
+   * Importar doze meses cria doze pagamentos de fatura, e cada um tira
+   * dinheiro de verdade da conta — ela fica muito negativa até o extrato
+   * dela ser importado no mesmo período. O conserto não precisa de
+   * palpite nem de conta de cabeça: o provedor manda o saldo atual da
+   * conta, e ele é a verdade.
+   *
+   * OFERTA, e não automático. Mexer no saldo de alguém sem perguntar é a
+   * última coisa que um app de dinheiro deveria fazer sozinho — e o número
+   * do banco pode estar à frente do que foi importado, se faltou mês.
+   *
+   * Some quando já bate: oferecer acertar o que está certo ensina a
+   * ignorar a oferta.
+   */
+  async function oferecerAcertoDeSaldo() {
+    if (!MODO_API || !imp || imp.ehCartao || !imp.openFinance) return;
+    var fonte = (of.fontes || []).filter(function (f) {
+      return f.destinoId === imp.destinoId && f.saldoDoBanco != null;
+    })[0];
+    if (!fonte) return;
+    var conta = byId(state.accounts, imp.destinoId);
+    if (!conta) return;
+
+    var doBanco = Number(fonte.saldoDoBanco);
+    if (Math.abs(doBanco - Number(conta.saldo)) < 0.005) return;
+
+    pedirConfirmacao({
+      titulo: "Acertar o saldo de " + conta.nome + "?",
+      ctx: "No app: " + brl(Number(conta.saldo)) + " · No banco: " + brl(doBanco),
+      detalhe: "O banco acabou de informar esse saldo. Acertar aqui deixa os dois iguais — " +
+        "é o que fecha a importação de histórico, porque os pagamentos de fatura antigos " +
+        "tiraram dinheiro da conta sem o extrato dela ter entrado ainda.",
+      acao: "Acertar pelo banco"
+    }, async function () {
+      var comHistorico = contaTemHistorico(imp.destinoId);
+      await comServidor("acertar o saldo", async function () {
+        await (comHistorico
+          ? api("/bank-accounts/" + imp.destinoId + "/adjust-balance", { newBalance: doBanco }, "PATCH")
+          : api("/bank-accounts/" + imp.destinoId + "/initial-balance", { initialBalance: doBanco }, "PATCH"));
+        await carregarDoServidor();
+      });
+      renderAll();
+    });
+  }
+
   /** Uma linha da importação no formato que a API espera. */
   function linhaParaApi(t) {
     var e = {
@@ -14472,6 +14566,7 @@
         await carregarDoServidor();
       });
       if (!ok) return;
+      await oferecerAcertoDeSaldo();
     } else {
       montado.linhas.forEach(function (t) {
         state.transactions.push(t);

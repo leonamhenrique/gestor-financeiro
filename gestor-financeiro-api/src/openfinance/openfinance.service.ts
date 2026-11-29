@@ -35,8 +35,8 @@ import { LimitesService } from '../billing/limites.service';
 import { cortarPorHistorico } from './historico';
 import { PolpClient, LancamentoDoProvedor, ConflitoDeConsentimento } from './polp.client';
 import { CreditCardsService } from '../credit-cards/credit-cards.service';
-import { hojeNoFuso } from '../credit-cards/invoice-statement';
-import { diaDoDesligamento } from './janela-do-banco';
+import { chaveDoMes, dia, hojeNoFuso } from '../credit-cards/invoice-statement';
+import { diaDoDesligamento, diasEntreDias } from './janela-do-banco';
 import { normalizarContraparte } from './contraparte';
 
 /** Está ligada? Sem a variável, o app se comporta exatamente como antes. */
@@ -50,6 +50,18 @@ export interface PropostaDeImportacao {
     providerAccountId: string;
     nome: string;
     bankAccountId: string | null;
+    /**
+     * O saldo que o BANCO diz, agora.
+     *
+     * O provedor já mandava e o app jogava fora. É o número que fecha a
+     * importação de histórico: doze meses de pagamento de fatura deixam a
+     * conta muito negativa até o extrato dela entrar no mesmo período, e
+     * acertar isso com um palpite seria trocar um erro por outro. Com o
+     * número do próprio banco não há palpite.
+     *
+     * Nulo quando o banco não manda.
+     */
+    saldo?: number | null;
     lancamentos: LancamentoDoProvedor[];
   }>;
   cartoes: Array<{
@@ -611,7 +623,7 @@ export class OpenFinanceService {
      * mesmas transações, e sem este corte a lista de conferência viria
      * cheia do que a pessoa já importou ontem. */
     const ids = todos.map((t) => t.providerTxId).filter(Boolean);
-    const [existentes, viraramTransferencia, nomesQueSaoSeus] = await Promise.all([
+    const [existentes, viraramTransferencia, nomesQueSaoSeus, pagamentosDeFatura] = await Promise.all([
       ids.length
         ? this.prisma.transaction.findMany({
             where: { userId, providerTxId: { in: ids } },
@@ -644,6 +656,35 @@ export class OpenFinanceService {
         select: { counterpartyName: true },
         distinct: ['counterpartyName'],
       }),
+      /* OS PAGAMENTOS DE FATURA, para o débito do extrato não virar
+       * despesa.
+       *
+       * O mesmo pagamento aparece duas vezes quando os dois bancos estão
+       * ligados: dentro da fatura do cartão e como débito na conta que
+       * pagou. Sem reconhecer o segundo, o mês conta o pagamento duas
+       * vezes — uma como quitação, outra como gasto.
+       *
+       * Só os que ainda não têm a perna da conta, mais os que já têm uma
+       * das pernas que estão chegando agora. O primeiro conjunto encolhe
+       * sozinho conforme a pessoa liga cada um; o segundo é a
+       * de-duplicação. */
+      this.prisma.invoicePayment.findMany({
+        where: {
+          invoice: { creditCard: { userId } },
+          OR: [
+            { providerTxIdConta: null },
+            ...(ids.length ? [{ providerTxIdConta: { in: ids } }] : []),
+          ],
+        },
+        select: {
+          id: true,
+          amount: true,
+          paidAt: true,
+          bankAccountId: true,
+          providerTxIdConta: true,
+          invoice: { select: { referenceMonth: true } },
+        },
+      }),
     ]);
     const seus = new Set(
       nomesQueSaoSeus.map((t) => normalizarContraparte(t.counterpartyName)).filter(Boolean),
@@ -661,6 +702,9 @@ export class OpenFinanceService {
     const jaTenho = new Set([
       ...existentes.map((t) => t.providerTxId),
       ...viraramTransferencia.map((t) => t.providerTxId),
+      /* O débito já ligado ao pagamento sai da lista pelo mesmo caminho do
+       * lançamento já importado: ele não é novidade nenhuma. */
+      ...pagamentosDeFatura.map((p) => p.providerTxIdConta).filter(Boolean),
     ]);
 
     const limpar = (lista: LancamentoDoProvedor[]) =>
@@ -672,7 +716,52 @@ export class OpenFinanceService {
             : t,
         );
 
-    for (const c of contas) c.lancamentos = limpar(c.lancamentos);
+    /* O DÉBITO QUE É PAGAMENTO DE FATURA.
+     *
+     * Só no extrato da CONTA: é lá que o pagamento sai. Casa por conta,
+     * valor e data próxima, e cada pagamento serve a uma linha só — dois
+     * débitos iguais no mesmo dia não podem apontar para o mesmo
+     * pagamento.
+     *
+     * A margem de dias existe porque o cartão registra o pagamento na data
+     * do vencimento e a conta na data em que o dinheiro saiu; medido no
+     * Inter, elas diferem. Três dias é folgado o bastante para o fim de
+     * semana e estreito o bastante para não casar com o mês seguinte.
+     *
+     * NADA É LIGADO SOZINHO. A tela oferece — uma transferência do mesmo
+     * valor no mesmo dia é indistinguível daqui, e ligar errado esconderia
+     * uma despesa de verdade. */
+    const livres = pagamentosDeFatura.filter((p) => !p.providerTxIdConta);
+    const usados = new Set<string>();
+    const pagamentoQueCombina = (conta: string | null, t: LancamentoDoProvedor) => {
+      if (!conta || t.tipo !== 'EXPENSE') return null;
+      return (
+        livres.find(
+          (p) =>
+            !usados.has(p.id) &&
+            p.bankAccountId === conta &&
+            Math.round(Number(p.amount) * 100) === Math.round(t.valor * 100) &&
+            Math.abs(diasEntreDias(dia(p.paidAt), t.data)) <= 3,
+        ) ?? null
+      );
+    };
+
+    for (const c of contas) {
+      c.lancamentos = limpar(c.lancamentos).map((t) => {
+        const p = pagamentoQueCombina(c.bankAccountId, t);
+        if (!p) return t;
+        usados.add(p.id);
+        return {
+          ...t,
+          pagamentoDaFatura: {
+            id: p.id,
+            mes: chaveDoMes(p.invoice.referenceMonth),
+            valor: Number(p.amount),
+            data: dia(p.paidAt),
+          },
+        };
+      });
+    }
     for (const k of cartoes) k.lancamentos = limpar(k.lancamentos);
 
     /* O teto de histórico do plano. Corta DEPOIS de tirar o que já entrou:
@@ -764,6 +853,49 @@ export class OpenFinanceService {
     await this.prisma.transaction.update({
       where: { id: meu.id },
       data: { providerTxId, syncedAt: new Date() },
+    });
+    return { vinculado: true };
+  }
+
+  /**
+   * "Este débito é aquele pagamento de fatura."
+   *
+   * O MESMO pagamento aparece duas vezes quando os dois bancos estão
+   * ligados: como a linha "pagamento de fatura" dentro da fatura do
+   * cartão, e como o débito no extrato da conta que pagou. É um dinheiro
+   * só saindo uma vez.
+   *
+   * Sem isto, o débito entra como despesa comum — e aí o mês tem o
+   * pagamento da fatura contado duas vezes, uma como quitação e outra como
+   * gasto. A pessoa veria o dobro sem nada na tela dizendo por quê.
+   *
+   * Nada é criado aqui, e nada do pagamento muda: entra só a identidade.
+   * Mesmo desenho de `vincularLancamento`.
+   */
+  async vincularPagamento(userId: string, paymentId: string, providerTxId: string) {
+    const meu = await this.prisma.invoicePayment.findFirst({
+      where: { id: paymentId, invoice: { creditCard: { userId } } },
+      select: { id: true, providerTxIdConta: true },
+    });
+    if (!meu) throw new NotFoundException('Pagamento não encontrado.');
+
+    if (meu.providerTxIdConta && meu.providerTxIdConta !== providerTxId) {
+      throw new BadRequestException('Este pagamento já está ligado a outro débito do banco.');
+    }
+
+    /* E o débito não pode pertencer a dois pagamentos — seria o mesmo
+     * dinheiro contado duas vezes, que é o que isto existe para evitar. */
+    const jaDeOutro = await this.prisma.invoicePayment.findFirst({
+      where: { providerTxIdConta: providerTxId, NOT: { id: paymentId } },
+      select: { id: true },
+    });
+    if (jaDeOutro) {
+      throw new BadRequestException('Este débito já está em outro pagamento.');
+    }
+
+    await this.prisma.invoicePayment.update({
+      where: { id: meu.id },
+      data: { providerTxIdConta: providerTxId },
     });
     return { vinculado: true };
   }

@@ -67,3 +67,12 @@ export function diaDoAvisoDeDesligamento(dia: string): string {
 function pad(n: number): string {
   return String(n).padStart(2, '0');
 }
+
+/** Quantos dias de calendário separam dois dias 'AAAA-MM-DD'. Negativo
+ * quando o primeiro é depois. Usado para casar o débito da conta com o
+ * pagamento da fatura: o cartão registra na data do vencimento e a conta
+ * na data em que o dinheiro saiu, e elas não coincidem. */
+export function diasEntreDias(de: string, ate: string): number {
+  const t = (d: string) => new Date(d + 'T00:00:00Z').getTime();
+  return Math.round((t(ate) - t(de)) / 86400000);
+}

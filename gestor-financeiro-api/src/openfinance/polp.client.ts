@@ -68,6 +68,19 @@ export interface LancamentoDoProvedor {
    * para outra pessoa — os dois chegam do banco com a mesma categoria.
    */
   seuNome?: boolean;
+  /**
+   * Este débito parece ser um PAGAMENTO DE FATURA que já existe no app.
+   *
+   * O mesmo pagamento aparece duas vezes quando o cartão e a conta estão
+   * ligados: dentro da fatura, e como débito na conta que pagou. Sem esta
+   * marca o débito entra como despesa, e o mês conta o pagamento duas
+   * vezes — uma como quitação, outra como gasto.
+   *
+   * Não vem do provedor: é somado em `paraImportar`. A tela OFERECE ligar;
+   * nada é ligado sozinho, porque uma transferência do mesmo valor no
+   * mesmo dia é indistinguível daqui.
+   */
+  pagamentoDaFatura?: { id: string; mes: string; valor: number; data: string };
   /** Parcela `n` de `total`, quando é compra parcelada. */
   parcela?: { numero: number; total: number } | null;
   /** Já faturada? `false` = parcela futura. Ver armadilha 3. */
