@@ -12,6 +12,17 @@ import { TransactionType } from '@prisma/client';
 import { NotFoundException } from '@nestjs/common';
 import { TransactionsService } from './transactions.service';
 
+/* O dublê do serviço de pagamento de fatura.
+ *
+ * A importação pode criar pagamento de fatura, e o desfazer tem de
+ * alcançá-lo — por isso o serviço entrou aqui. Nestes testes o assunto é
+ * outro, e o dublê não faz nada: quem prova o pagamento importado é
+ * `invoice-payments.service.spec.ts`. */
+function pagamentosDeFatura() {
+  return { pagarEm: jest.fn(), desfazerDoLote: jest.fn(async () => []) };
+}
+
+
 const utc = (s: string) => new Date(s + 'T00:00:00.000Z');
 
 /* O lote pode trazer transferencia junto. Nestes testes nao traz, e o
@@ -106,7 +117,7 @@ describe('TransactionsService — importar extrato', () => {
         count: jest.fn(async () => 0),
       },
     };
-    service = new TransactionsService(prisma, transferencias as any);
+    service = new TransactionsService(prisma, transferencias as any, pagamentosDeFatura() as any);
   });
 
   const linha = (amount: number, extra: any = {}) => ({

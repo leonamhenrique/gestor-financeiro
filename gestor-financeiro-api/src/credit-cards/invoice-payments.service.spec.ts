@@ -31,6 +31,7 @@ function bancoEmMemoria() {
   const prisma: any = {
     creditCard: {
       findFirst: async ({ where }: any) => db.cartoes.find((c: any) => c.id === where.id && c.userId === where.userId) ?? null,
+      findUnique: async ({ where }: any) => db.cartoes.find((c: any) => c.id === where.id) ?? null,
     },
     bankAccount: {
       findFirst: async ({ where }: any) => db.contas.find((c: any) => c.id === where.id && c.userId === where.userId) ?? null,
@@ -62,6 +63,13 @@ function bancoEmMemoria() {
         const f = p && db.faturas.find((x: any) => x.id === p.invoiceId);
         return p && f && f.creditCardId === where.invoice.creditCardId ? { ...p, invoice: f } : null;
       },
+      findMany: async ({ where }: any) =>
+        db.pagamentos
+          .filter((p: any) => !where?.importBatchId || p.importBatchId === where.importBatchId)
+          .map((p: any) => ({
+            ...p,
+            invoice: { creditCardId: db.faturas.find((f: any) => f.id === p.invoiceId)?.creditCardId },
+          })),
       update: async ({ where, data }: any) => Object.assign(db.pagamentos.find((p: any) => p.id === where.id), data),
       delete: async ({ where }: any) => {
         db.pagamentos = db.pagamentos.filter((p: any) => p.id !== where.id);
@@ -280,6 +288,101 @@ describe('InvoicePaymentsService', () => {
       db.cartoes.push({ id: 'card-2', userId: 'u1', closingDay: 5, dueDay: 12 });
       await expect(service.desfazer('u1', 'card-2', p.id)).rejects.toBeInstanceOf(NotFoundException);
       expect(saldo()).toBe(4900);
+    });
+  });
+});
+
+/* IMPORTAR DOZE MESES DE CARTAO SEM ISTO DEIXA DOZE FATURAS EM ABERTO --
+ * uma divida de milhares que ja foi paga. A linha "pagamento de fatura" que
+ * vem dentro do extrato passa a poder virar pagamento de verdade, pelo
+ * MESMO caminho do botao "Pagar fatura".
+ *
+ * O que estes testes defendem e o caminho de volta: um desfazer que deixa
+ * pagamentos para tras mente duas vezes -- o dinheiro continua fora da
+ * conta e a fatura continua marcada como paga. */
+describe('pagamento criado por importacao', () => {
+  let db: any;
+  let service: InvoicePaymentsService;
+  let prisma: any;
+  const saldo = (id = 'acc-1') => db.contas.find((c: any) => c.id === id).currentBalance;
+
+  beforeEach(() => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    jest.setSystemTime(new Date('2026-09-13T15:00:00Z'));
+    const b = bancoEmMemoria();
+    db = b.db;
+    prisma = b.prisma;
+    service = new InvoicePaymentsService(prisma);
+    fatura(db, '2026-09', 845.3);
+  });
+  afterEach(() => jest.useRealTimers());
+
+  const pagarImportado = (valor: number, lote = 'imp-1', idDoCartao?: string) =>
+    service.pagarEm(prisma, 'u1', 'card-1', '2026-09', { bankAccountId: 'acc-1', amount: valor }, {
+      importBatchId: lote,
+      importedAt: new Date('2026-09-13T15:00:00Z'),
+      providerTxIdCartao: idDoCartao ?? null,
+    });
+
+  it('o pagamento guarda o lote e a perna do cartao', async () => {
+    await pagarImportado(300, 'imp-1', 'tx-cartao-1');
+    expect(db.pagamentos[0]).toMatchObject({
+      importBatchId: 'imp-1',
+      providerTxIdCartao: 'tx-cartao-1',
+      providerTxIdConta: null,
+    });
+  });
+
+  it('e desconta da conta, como qualquer pagamento', async () => {
+    await pagarImportado(300);
+    expect(saldo()).toBe(4700);
+  });
+
+  /* Pagamento feito a mao continua sem lote: desfazer uma importacao nao
+   * pode levar junto o que a pessoa pagou no botao. */
+  it('o pagamento feito a mao nao ganha lote', async () => {
+    await service.pagar('u1', 'card-1', '2026-09', { bankAccountId: 'acc-1', amount: 100 });
+    expect(db.pagamentos[0].importBatchId).toBeNull();
+  });
+
+  describe('desfazer o lote', () => {
+    it('devolve o dinheiro e apaga os pagamentos', async () => {
+      await pagarImportado(300, 'imp-1', 'tx-1');
+      await pagarImportado(200, 'imp-1', 'tx-2');
+      expect(saldo()).toBe(4500);
+
+      const desfeitos = await service.desfazerDoLote(prisma, 'u1', 'imp-1');
+
+      expect(desfeitos).toHaveLength(2);
+      expect(saldo()).toBe(5000);
+      expect(db.pagamentos).toHaveLength(0);
+    });
+
+    /* A fatura volta a ficar em aberto: deixa-la PAID com o pagamento
+     * apagado seria a mentira mais cara dos dois lados. */
+    it('a fatura volta a nao estar paga', async () => {
+      await pagarImportado(845.3, 'imp-1');
+      expect(db.faturas[0].status).toBe('PAID');
+
+      await service.desfazerDoLote(prisma, 'u1', 'imp-1');
+
+      expect(db.faturas[0].status).not.toBe('PAID');
+      expect(db.faturas[0].paidAt).toBeNull();
+    });
+
+    it('nao toca em pagamento de outro lote', async () => {
+      await pagarImportado(300, 'imp-1');
+      await pagarImportado(200, 'imp-2');
+
+      await service.desfazerDoLote(prisma, 'u1', 'imp-1');
+
+      expect(db.pagamentos).toHaveLength(1);
+      expect(db.pagamentos[0].importBatchId).toBe('imp-2');
+      expect(saldo()).toBe(4800);
+    });
+
+    it('lote sem pagamento nenhum nao e erro', async () => {
+      await expect(service.desfazerDoLote(prisma, 'u1', 'imp-vazio')).resolves.toEqual([]);
     });
   });
 });

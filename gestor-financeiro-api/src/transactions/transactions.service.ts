@@ -43,6 +43,7 @@ import { resolveInvoicePeriod, validateAmount, validateAccountXorCard } from './
 import { CicloDoCartao, Viradas, cicloDaDataVirada, datasDoMesChave } from '../credit-cards/billing-cycle';
 import { FaturaCalculada, chaveDoMes, dia, faturaAtual, hojeNoFuso, montarFaturas, viradasDe } from '../credit-cards/invoice-statement';
 import { MAX_OCORRENCIAS, MIN_OCORRENCIAS, dataDaOcorrencia, dataParaMes, faturaDaOcorrencia, mesParaData, moverParaOMes, somarMesesNoMes } from './series.utils';
+import { InvoicePaymentsService } from '../credit-cards/invoice-payments.service';
 
 const MES_VALIDO = /^\d{4}-(0[1-9]|1[0-2])$/;
 
@@ -119,6 +120,7 @@ export class TransactionsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly transferencias: TransfersService,
+    private readonly pagamentos: InvoicePaymentsService,
   ) {}
 
   // ----------------------------------------------------------
@@ -227,6 +229,21 @@ export class TransactionsService {
       providerTxId?: string;
       counterpartyName?: string;
     }[] = [],
+    /* Os PAGAMENTOS DE FATURA que a pessoa marcou. Vêm no mesmo lote pelo
+     * mesmo motivo das transferências — o Desfazer tem de ser um só —, e
+     * são criados POR ÚLTIMO: pagar confere o valor contra o que a fatura
+     * tem em aberto, e a fatura só tem valor depois que os lançamentos
+     * dela entraram. */
+    pagamentos: {
+      creditCardId: string;
+      /** A fatura, em AAAA-MM. */
+      mes: string;
+      bankAccountId: string;
+      amount: number;
+      paidAt?: string;
+      /** A linha "pagamento de fatura" que veio dentro da fatura. */
+      providerTxIdCartao?: string;
+    }[] = [],
   ) {
     const importedAt = new Date();
 
@@ -287,6 +304,30 @@ export class TransactionsService {
             importedAt,
           });
         }
+        /* POR ÚLTIMO, e dentro da MESMA transação.
+         *
+         * Por último porque pagar confere o valor contra o aberto da
+         * fatura, e o aberto só existe depois que os lançamentos entraram.
+         * Na mesma transação porque ou o lote inteiro vale, ou nada vale:
+         * um pagamento gravado ao lado de lançamentos que não entraram
+         * deixaria a fatura paga e vazia.
+         *
+         * `pagarEm` é o MESMO caminho do botão "Pagar fatura" — trava o
+         * cartão, confere o pagável, desconta do saldo e reconsolida. */
+        for (const p of pagamentos) {
+          await this.pagamentos.pagarEm(
+            tx,
+            userId,
+            p.creditCardId,
+            p.mes,
+            { bankAccountId: p.bankAccountId, amount: p.amount, paidAt: p.paidAt },
+            {
+              importBatchId: batchId,
+              importedAt,
+              providerTxIdCartao: p.providerTxIdCartao ?? null,
+            },
+          );
+        }
         return criados;
       },
       // O padrão do Prisma é 5s, e um extrato grande passa disso com folga:
@@ -313,7 +354,15 @@ export class TransactionsService {
          * isso o "não encontrada" só vale quando os dois lados estão vazios:
          * senão, desfazer esse lote responderia 404 com o dinheiro mexido. */
         const movidas = await this.transferencias.desfazerDoLote(tx, userId, batchId);
-        if (!alvo.length && !movidas.length) throw new NotFoundException('Importação não encontrada');
+        /* E os pagamentos de fatura que o lote criou. Sem isto, desfazer
+         * uma importação de doze faturas deixaria doze pagamentos para
+         * trás: o dinheiro fora da conta e as faturas marcadas como pagas.
+         * Entram na conta do "não encontrada" pelo mesmo motivo das
+         * transferências — um lote pode ter criado só pagamentos. */
+        const quitacoes = await this.pagamentos.desfazerDoLote(tx, userId, batchId);
+        if (!alvo.length && !movidas.length && !quitacoes.length) {
+          throw new NotFoundException('Importação não encontrada');
+        }
 
         for (const t of alvo) {
           await this.reverseEffect(tx, this.efeitoDe(t));
@@ -325,7 +374,7 @@ export class TransactionsService {
          * a parecer novo, e entra de novo. Aqui só se INFORMA — registrar a
          * recusa é do módulo de Open Finance, e este não conhece aquele. */
         return {
-          removed: alvo.length + movidas.length,
+          removed: alvo.length + movidas.length + quitacoes.length,
           providerTxIds: [...alvo, ...movidas]
             .map((t) => t.providerTxId)
             .filter(Boolean) as string[],

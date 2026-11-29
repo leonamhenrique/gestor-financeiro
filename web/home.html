@@ -13699,7 +13699,26 @@
               ? '<button type="button" class="pill imp-mesmo" data-i="' + i + '">É o mesmo</button>'
               : "")
           : "") +
-        (l.pagamento ? '<span class="imp-tag">pagamento da fatura</span>' : "") +
+        (l.pagamento
+          ? '<span class="imp-tag">pagamento da fatura' +
+            (faturaQuitadaPor() ? " de " + esc(rotuloMes(parseMonthKey(faturaQuitadaPor())).toLowerCase()) : "") +
+            "</span>"
+          : "") +
+        /* A LINHA DE PAGAMENTO GANHA AÇÃO PRÓPRIA.
+         *
+         * Ela nasce desmarcada e continua assim: marcada, ela entraria como
+         * receita no cartão e abateria a fatura como se fosse estorno, sem
+         * tirar dinheiro de conta nenhuma. O que ela precisa é virar
+         * PAGAMENTO — o mesmo que o botão "Pagar fatura" cria.
+         *
+         * Sem isto, quem importa doze meses abre fatura por fatura e paga
+         * uma a uma. Só com servidor: pagamento de fatura é registro do
+         * servidor, e em modo demonstração ele não existe. */
+        (l.pagamento && MODO_API && imp.ehCartao && state.accounts.length
+          ? (l.quitar === undefined
+              ? '<button type="button" class="pill imp-qt" data-i="' + i + '">Registrar como pagamento</button>'
+              : selectDaContaQuePagou(l, i))
+          : "") +
         /* O banco levantou a mão. É sugestão, e some assim que a pessoa
          * decide — para os dois lados. */
         /* A etiqueta mudou de dono. Ela dizia "o banco diz que é
@@ -13736,7 +13755,12 @@
       /* Transferência com a outra conta escolhida já está resolvida: ela
        * não tem categoria para faltar. Sem a outra conta, continua
        * pendente — é a pergunta que falta responder. */
-      var pronta = l.transferencia !== undefined ? !!l.transferencia : !!(l.categoriaId || l.criar);
+      /* Pagamento de fatura está pronto quando tem a CONTA, e não a
+       * categoria: ele não tem categoria nenhuma, e sem este ramo a linha
+       * ficaria para sempre em "precisam de você". */
+      var pronta = l.quitar !== undefined
+        ? !!l.quitar
+        : l.transferencia !== undefined ? !!l.transferencia : !!(l.categoriaId || l.criar);
       (pronta ? prontas : pendentes).push(i);
     });
 
@@ -13779,7 +13803,15 @@
      * do mês que o app mostra depois — e a pessoa teria de escolher em qual
      * dos dois acreditar. */
     var transferidas = marcadas.filter(function (l) { return l.transferencia !== undefined; });
-    marcadas.filter(function (l) { return l.transferencia === undefined; }).forEach(function (l) {
+    /* O pagamento de fatura também fica fora das duas somas, e pelo mesmo
+     * motivo: ele não é receita nem despesa. É dívida sendo quitada —
+     * dinheiro que já era seu saindo da conta para cobrir o que já foi
+     * gasto. Somá-lo como entrada infla o resultado do mês com um dinheiro
+     * que nunca entrou. */
+    var quitando = marcadas.filter(function (l) { return l.quitar !== undefined; });
+    marcadas.filter(function (l) {
+      return l.transferencia === undefined && l.quitar === undefined;
+    }).forEach(function (l) {
       if (l.base.tipo === "EXPENSE") saidas += l.base.valor;
       else { entradas += l.base.valor; if (l.pagamento) pago += l.base.valor; }
     });
@@ -13793,12 +13825,15 @@
      * MARCADO: pedir categoria para uma linha que não vai entrar é pedir
      * trabalho que não serve para nada. */
     var semCategoria = marcadas.filter(function (l) {
-      return l.transferencia === undefined && !l.categoriaId && !l.criar;
+      return l.transferencia === undefined && l.quitar === undefined && !l.categoriaId && !l.criar;
     }).length;
     var semConta = transferidas.filter(function (l) { return !l.transferencia; }).length;
+    var semContaPg = quitando.filter(function (l) { return !l.quitar; }).length;
     document.getElementById("imp-resumo").innerHTML =
       "<span>marcados<b>" + marcadas.length + " de " + imp.linhas.length + "</b></span>" +
       (semCategoria ? "<span>sem categoria<b>" + semCategoria + "</b></span>" : "") +
+      (quitando.length ? "<span>pagamentos de fatura<b>" + quitando.length + "</b></span>" : "") +
+      (semContaPg ? "<span>sem a conta que pagou<b>" + semContaPg + "</b></span>" : "") +
       (transferidas.length ? "<span>transferências<b>" + transferidas.length + "</b></span>" : "") +
       (semConta ? "<span>sem a outra conta<b>" + semConta + "</b></span>" : "") +
       "<span>saídas<b class='num'>" + money(saidas) + "</b></span>" +
@@ -13880,6 +13915,13 @@
       l.chaveRegra = chaveDeLojista(l.base.desc);
       l.origem = "";
     }
+    if (e.target.classList.contains("imp-qt-conta")) {
+      var lq = imp.linhas[Number(e.target.getAttribute("data-i"))];
+      lq.quitar = e.target.value;
+      /* A escolha vale para as próximas linhas desta importação. */
+      if (lq.quitar) imp.contaQuePagou = lq.quitar;
+      return;
+    }
     if (e.target.classList.contains("imp-tr-conta")) {
       l.transferencia = e.target.value;
       atualizarResumoDaImportacao();
@@ -13893,6 +13935,28 @@
    * grupo. `l.transferencia` indefinido é "lançamento normal"; string vazia
    * é "transferência, outra conta ainda não escolhida". */
   document.getElementById("imp-lista").addEventListener("click", function (e) {
+    var q = e.target.closest(".imp-qt");
+    if (q) {
+      var lq = imp.linhas[Number(q.getAttribute("data-i"))];
+      if (lq.quitar === undefined) {
+        /* Já com a conta lembrada da importação, ou a do cadastro do
+         * cartão. Pagamento de fatura não tem categoria — ele não é
+         * despesa, é a dívida sendo quitada. */
+        lq.quitar = imp.contaQuePagou || contaPadraoDoCartao() || "";
+        lq.categoriaId = ""; lq.criar = ""; lq.origem = "";
+        /* Linha de pagamento nasce DESMARCADA, e tem de passar a entrar:
+         * ela vai virar pagamento, e pagamento é parte do lote. */
+        lq.marcada = true;
+        if (lq.quitar) imp.contaQuePagou = lq.quitar;
+      } else {
+        delete lq.quitar;
+        /* De volta ao padrão dela: fora do lote. Deixá-la marcada a faria
+         * entrar como receita no cartão, que é o que ela nunca deve ser. */
+        lq.marcada = false;
+      }
+      pintarImportacao();
+      return;
+    }
     var b = e.target.closest(".imp-tr");
     if (!b) return;
     var l = imp.linhas[Number(b.getAttribute("data-i"))];
@@ -14207,6 +14271,72 @@
     return { linhas: linhas, projetadas: projetadas, puladasPorFatura: puladasPorFatura };
   }
 
+  /**
+   * Qual fatura este pagamento quita.
+   *
+   * A de UM MÊS ANTES da que está sendo importada. O pagamento aparece
+   * como crédito DENTRO da fatura seguinte — o que você paga em dezembro
+   * quita a fatura de novembro —, e foi assim que o extrato do Inter veio,
+   * medido em 22/11/2026. Apontar para a própria fatura faria o app recusar
+   * o pagamento por ser maior que o aberto dela.
+   */
+  function faturaQuitadaPor() {
+    if (!imp || !imp.fatura) return "";
+    var d = adicionarMeses(new Date(imp.fatura.y, imp.fatura.m, 1), -1);
+    return monthKey({ y: d.getFullYear(), m: d.getMonth() });
+  }
+
+  /** A conta que o cartão aponta no cadastro — o palpite de abertura, e
+   * nada mais: a pessoa troca no mesmo lugar. Vazio quando o cartão não
+   * tem conta ligada, e aí o select abre sem escolha. */
+  function contaPadraoDoCartao() {
+    var k = imp && imp.destinoId ? byId(state.cards, imp.destinoId) : null;
+    return (k && k.contaId) || "";
+  }
+
+  /**
+   * De qual conta saiu o pagamento da fatura.
+   *
+   * A escolha é lembrada para a importação inteira (`imp.contaQuePagou`):
+   * quem está registrando doze pagamentos do mesmo cartão pagou todos da
+   * mesma conta, e perguntar doze vezes é cobrar doze vezes pela mesma
+   * resposta. Trocar numa linha muda a lembrança — a próxima já nasce com
+   * a nova.
+   */
+  function selectDaContaQuePagou(l, i) {
+    return '<select class="imp-qt-conta" aria-label="Pago pela conta" data-i="' + i + '">' +
+      '<option value="">Pago pela conta…</option>' +
+      state.accounts.filter(function (c) { return c.isActive !== false; }).map(function (c) {
+        return '<option value="' + esc(c.id) + '"' + (l.quitar === c.id ? " selected" : "") + ">" +
+          esc(c.nome) + "</option>";
+      }).join("") +
+      '</select>' +
+      '<button type="button" class="pill imp-qt" data-i="' + i + '">Não é pagamento</button>';
+  }
+
+  /**
+   * As linhas marcadas como PAGAMENTO DE FATURA, na forma que a API espera.
+   *
+   * O valor vai positivo: a linha vem do extrato do cartão como crédito
+   * (`INCOME`), porque lá ela abate a fatura — mas o que ela é, do lado de
+   * cá, é dinheiro saindo de uma conta. Quem desconta do saldo é o
+   * servidor, pelo mesmo caminho do botão "Pagar fatura".
+   */
+  function pagamentosDaImportacao(marcadas) {
+    return marcadas
+      .filter(function (l) { return l.quitar; })
+      .map(function (l) {
+        return {
+          creditCardId: imp.destinoId,
+          mes: faturaQuitadaPor(),
+          bankAccountId: l.quitar,
+          amount: Math.abs(l.base.valor),
+          paidAt: l.base.data,
+          providerTxIdCartao: imp.openFinance ? (l.base.fitid || undefined) : undefined
+        };
+      });
+  }
+
   /** Uma linha da importação no formato que a API espera. */
   function linhaParaApi(t) {
     var e = {
@@ -14258,8 +14388,26 @@
     /* Daqui para baixo "marcadas" são só os LANÇAMENTOS. A transferência
      * segue por outro caminho: ela não tem categoria, não vira série, não
      * entra em fatura e não é receita nem despesa. */
-    var marcadas = todasMarcadas.filter(function (l) { return l.transferencia === undefined; });
+    /* O pagamento de fatura segue por um terceiro caminho, pelo mesmo
+     * motivo da transferência: ele não é lançamento. Não tem categoria,
+     * não entra em fatura como compra, e o que ele faz é quitar dívida. */
+    var marcadas = todasMarcadas.filter(function (l) {
+      return l.transferencia === undefined && l.quitar === undefined;
+    });
     var transferencias = transferenciasDaImportacao(todasMarcadas);
+    var quitacoes = pagamentosDaImportacao(todasMarcadas);
+
+    /* Marcada como pagamento e sem dizer de qual conta saiu: mesma
+     * pergunta aberta da transferência, e a mesma resposta — não escolher
+     * conta pela pessoa. */
+    var semContaPg = todasMarcadas.filter(function (l) { return l.quitar === ""; });
+    if (semContaPg.length) {
+      avisar("Falta a conta que pagou",
+        semContaPg.length + (semContaPg.length === 1
+          ? " pagamento está sem a conta. Escolha de onde o dinheiro saiu."
+          : " pagamentos estão sem a conta. Escolha em cada um de onde o dinheiro saiu."));
+      return;
+    }
 
     /* Marcada como transferência e sem dizer de onde: é a pergunta que a
      * pessoa abriu e não fechou. Entrar assim significaria escolher a conta
@@ -14311,7 +14459,12 @@
           items: montado.linhas.map(linhaParaApi),
           /* No MESMO lote: desfazer a importação é um clique só, e ele tem
            * de alcançar o dinheiro que mudou de conta também. */
-          transferencias: transferencias
+          transferencias: transferencias,
+          /* E os pagamentos de fatura, pela mesma razão. O servidor os cria
+           * POR ÚLTIMO dentro da transação: pagar confere o valor contra o
+           * aberto da fatura, e o aberto só existe depois que os
+           * lançamentos dela entraram. */
+          pagamentos: quitacoes
         });
         // Recarrega em vez de confiar na resposta: saldo da conta, total da
         // fatura e status dela mudaram todos juntos, e remontá-los aqui seria

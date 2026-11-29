@@ -50,37 +50,68 @@ export class InvoicePaymentsService {
     mes: string,
     dados: { bankAccountId: string; amount: number; paidAt?: string },
   ) {
+    return this.prisma.$transaction((tx) => this.pagarEm(tx, userId, creditCardId, mes, dados));
+  }
+
+  /**
+   * Pagar DENTRO de uma transação que já está aberta.
+   *
+   * Existe porque a importação cria pagamentos no mesmo `$transaction` do
+   * lote — e `$transaction` não aninha. A alternativa seria a importação
+   * repetir a trava do cartão, a conferência do pagável e o desconto no
+   * saldo; três regras duplicadas, que no primeiro ajuste divergem. Mesmo
+   * desenho do `criarEm` dos lançamentos e das transferências.
+   *
+   * `origem` é o que distingue o pagamento feito à mão do importado: o lote
+   * é o que faz o "Desfazer esta importação" alcançá-lo, e os dois ids do
+   * provedor são o que impede o mesmo pagamento de entrar duas vezes.
+   */
+  async pagarEm(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    creditCardId: string,
+    mes: string,
+    dados: { bankAccountId: string; amount: number; paidAt?: string },
+    origem: {
+      importBatchId?: string;
+      importedAt?: Date;
+      providerTxIdCartao?: string | null;
+      providerTxIdConta?: string | null;
+    } = {},
+  ) {
     if (!MES_VALIDO.test(mes)) throw new BadRequestException('Mês da fatura inválido. Use AAAA-MM.');
     const valor = this.validarValor(dados.amount);
 
-    return this.prisma.$transaction(async (tx) => {
-      const cartao = await this.travarCartao(tx, userId, creditCardId);
-      await this.contaDoUsuario(tx, userId, dados.bankAccountId);
+    const cartao = await this.travarCartao(tx, userId, creditCardId);
+    await this.contaDoUsuario(tx, userId, dados.bankAccountId);
 
-      const faturas = montarFaturas(cartao, await this.faturasGravadas(tx, creditCardId), hojeNoFuso());
-      const alvo = faturas.find((f) => f.referenceMonth === mes);
-      this.conferirPagavel(alvo, faturas, mes, valor, 0);
+    const faturas = montarFaturas(cartao, await this.faturasGravadas(tx, creditCardId), hojeNoFuso());
+    const alvo = faturas.find((f) => f.referenceMonth === mes);
+    this.conferirPagavel(alvo, faturas, mes, valor, 0);
 
-      // Fatura que só existe por causa do transporte ainda não tem linha no
-      // banco: nasce agora, com as datas do ciclo do cartão.
-      const invoiceId = alvo!.id ?? (await this.criarFatura(tx, creditCardId, mes, cartao)).id;
+    // Fatura que só existe por causa do transporte ainda não tem linha no
+    // banco: nasce agora, com as datas do ciclo do cartão.
+    const invoiceId = alvo!.id ?? (await this.criarFatura(tx, creditCardId, mes, cartao)).id;
 
-      const pagamento = await tx.invoicePayment.create({
-        data: {
-          invoiceId,
-          bankAccountId: dados.bankAccountId,
-          amount: valor,
-          paidAt: this.dataDoPagamento(dados.paidAt),
-        },
-      });
-      await tx.bankAccount.update({
-        where: { id: dados.bankAccountId },
-        data: { currentBalance: { decrement: valor } },
-      });
-
-      await this.consolidar(tx, creditCardId, cartao);
-      return this.paraResposta(pagamento);
+    const pagamento = await tx.invoicePayment.create({
+      data: {
+        invoiceId,
+        bankAccountId: dados.bankAccountId,
+        amount: valor,
+        paidAt: this.dataDoPagamento(dados.paidAt),
+        importBatchId: origem.importBatchId ?? null,
+        importedAt: origem.importedAt ?? null,
+        providerTxIdCartao: origem.providerTxIdCartao ?? null,
+        providerTxIdConta: origem.providerTxIdConta ?? null,
+      },
     });
+    await tx.bankAccount.update({
+      where: { id: dados.bankAccountId },
+      data: { currentBalance: { decrement: valor } },
+    });
+
+    await this.consolidar(tx, creditCardId, cartao);
+    return this.paraResposta(pagamento);
   }
 
   async editar(
@@ -142,6 +173,50 @@ export class InvoicePaymentsService {
       await tx.invoicePayment.delete({ where: { id: paymentId } });
       await this.consolidar(tx, creditCardId, cartao);
     });
+  }
+
+  /**
+   * Desfaz os pagamentos que uma IMPORTAÇÃO criou.
+   *
+   * Chamado de dentro da transação do desfazer, ao lado do que apaga
+   * lançamentos e transferências. Sem isto, desfazer uma importação de doze
+   * faturas deixaria doze pagamentos para trás: o dinheiro continuaria fora
+   * da conta e as faturas continuariam marcadas como pagas — um desfazer
+   * que mente é pior que nenhum.
+   *
+   * Cada pagamento devolve o dinheiro à conta e cada cartão tocado é
+   * reconsolidado UMA vez no fim: consolidar a cada pagamento refaria a
+   * mesma conta doze vezes, e o resultado seria o mesmo.
+   *
+   * NÃO confere `conferirTransporteJaPago`, ao contrário do desfazer
+   * avulso. Ali a pergunta é "tirar este pagamento quebra uma fatura
+   * seguinte que já foi paga?"; aqui o lote inteiro sai junto, e a fatura
+   * seguinte — se veio do mesmo lote — sai com ele.
+   */
+  async desfazerDoLote(tx: Prisma.TransactionClient, userId: string, batchId: string) {
+    const pagamentos = await tx.invoicePayment.findMany({
+      where: { importBatchId: batchId, invoice: { creditCard: { userId } } },
+      include: { invoice: { select: { creditCardId: true } } },
+    });
+    if (!pagamentos.length) return [];
+
+    for (const p of pagamentos) {
+      await tx.bankAccount.update({
+        where: { id: p.bankAccountId },
+        data: { currentBalance: { increment: Number(p.amount) } },
+      });
+      await tx.invoicePayment.delete({ where: { id: p.id } });
+    }
+
+    const cartoes = [...new Set(pagamentos.map((p) => p.invoice.creditCardId))];
+    for (const creditCardId of cartoes) {
+      const cartao = await tx.creditCard.findUnique({
+        where: { id: creditCardId },
+        select: { closingDay: true, dueDay: true },
+      });
+      if (cartao) await this.consolidar(tx, creditCardId, cartao);
+    }
+    return pagamentos;
   }
 
   // ----------------------------------------------------------

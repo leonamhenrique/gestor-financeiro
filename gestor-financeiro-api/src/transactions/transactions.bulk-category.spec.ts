@@ -13,6 +13,17 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { TransactionsService } from './transactions.service';
 
+/* O dublê do serviço de pagamento de fatura.
+ *
+ * A importação pode criar pagamento de fatura, e o desfazer tem de
+ * alcançá-lo — por isso o serviço entrou aqui. Nestes testes o assunto é
+ * outro, e o dublê não faz nada: quem prova o pagamento importado é
+ * `invoice-payments.service.spec.ts`. */
+function pagamentosDeFatura() {
+  return { pagarEm: jest.fn(), desfazerDoLote: jest.fn(async () => []) };
+}
+
+
 /* O lote pode trazer transferencia junto. Nestes testes nao traz, e o
  * dublê existe só para o serviço poder ser construído — se algum dia
  * for chamado sem que o teste espere, o jest.fn() denuncia. */
@@ -77,7 +88,7 @@ describe('TransactionsService — reclassificar em lote', () => {
       bankAccount: { update: jest.fn(async () => { mexeuEmSaldo++; }) },
       creditCardInvoice: { upsert: jest.fn(async () => { mexeuEmFatura++; }), findMany: jest.fn(async () => []) },
     };
-    service = new TransactionsService(prisma, transferencias as any);
+    service = new TransactionsService(prisma, transferencias as any, pagamentosDeFatura() as any);
   });
 
   const cat = (id: string) => transacoes.get(id)?.categoryId;

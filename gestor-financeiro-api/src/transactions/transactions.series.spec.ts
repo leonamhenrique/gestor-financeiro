@@ -14,6 +14,17 @@ import { BadRequestException } from '@nestjs/common';
 import { SeriesFrequency, SeriesKind, TransactionType } from '@prisma/client';
 import { TransactionsService } from './transactions.service';
 
+/* O dublê do serviço de pagamento de fatura.
+ *
+ * A importação pode criar pagamento de fatura, e o desfazer tem de
+ * alcançá-lo — por isso o serviço entrou aqui. Nestes testes o assunto é
+ * outro, e o dublê não faz nada: quem prova o pagamento importado é
+ * `invoice-payments.service.spec.ts`. */
+function pagamentosDeFatura() {
+  return { pagarEm: jest.fn(), desfazerDoLote: jest.fn(async () => []) };
+}
+
+
 const utc = (s: string) => new Date(s + 'T00:00:00.000Z');
 const CARTAO = { id: 'card-1', closingDay: 10, dueDay: 17 };
 
@@ -149,7 +160,7 @@ describe('TransactionsService — séries e fatura escolhida', () => {
     saldo = 1000;
     seq = 0;
     jest.clearAllMocks();
-    service = new TransactionsService(prisma, transferencias as any);
+    service = new TransactionsService(prisma, transferencias as any, pagamentosDeFatura() as any);
   });
 
   afterEach(() => jest.useRealTimers());

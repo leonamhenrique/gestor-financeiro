@@ -18,6 +18,15 @@ import { TransactionsService } from './transactions.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { TransfersService } from '../transfers/transfers.service';
 import { TransactionType, SeriesKind, SeriesFrequency } from '@prisma/client';
+import { InvoicePaymentsService } from '../credit-cards/invoice-payments.service';
+
+/* O dublê do serviço de pagamento de fatura. A importação pode criar
+ * pagamento, e o desfazer tem de alcançá-lo — por isso o serviço entrou na
+ * dependência. Aqui ele não faz nada. */
+function pagamentosDeFatura() {
+  return { pagarEm: jest.fn(), desfazerDoLote: jest.fn(async () => []) };
+}
+
 
 /** Erro que o Prisma levanta quando um índice único é violado. */
 class ErroDeUnicidade extends Error {
@@ -90,7 +99,7 @@ describe('idempotência de create()', () => {
     };
 
     const module: TestingModule = await Test.createTestingModule({
-      providers: [TransactionsService, { provide: PrismaService, useValue: prisma }, { provide: TransfersService, useValue: transferencias }],
+      providers: [TransactionsService, { provide: PrismaService, useValue: prisma }, { provide: TransfersService, useValue: transferencias }, { provide: InvoicePaymentsService, useValue: pagamentosDeFatura() }],
     }).compile();
     service = module.get<TransactionsService>(TransactionsService);
   });

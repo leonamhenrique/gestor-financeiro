@@ -22,6 +22,15 @@ import { PrismaService } from '../prisma/prisma.service';
 import { TransfersService } from '../transfers/transfers.service';
 import { TransactionType, TransactionSource } from '@prisma/client';
 import { resolveInvoicePeriod, validateAmount, validateAccountXorCard } from './transaction.utils';
+import { InvoicePaymentsService } from '../credit-cards/invoice-payments.service';
+
+/* O dublê do serviço de pagamento de fatura. A importação pode criar
+ * pagamento, e o desfazer tem de alcançá-lo — por isso o serviço entrou
+ * aqui. Nestes testes o assunto é outro, e o dublê não faz nada. */
+function pagamentosDeFatura() {
+  return { pagarEm: jest.fn(), desfazerDoLote: jest.fn(async () => []) };
+}
+
 
 // Datas como chegam de verdade: colunas @db.Date e "AAAA-MM-DD" da API são
 // meia-noite UTC. Ver billing-cycle.ts.
@@ -145,7 +154,7 @@ describe('TransactionsService (fluxo com Prisma mockado)', () => {
     };
 
     const module: TestingModule = await Test.createTestingModule({
-      providers: [TransactionsService, { provide: PrismaService, useValue: prismaMock }, { provide: TransfersService, useValue: transferencias }],
+      providers: [TransactionsService, { provide: PrismaService, useValue: prismaMock }, { provide: TransfersService, useValue: transferencias }, { provide: InvoicePaymentsService, useValue: pagamentosDeFatura() }],
     }).compile();
 
     service = module.get<TransactionsService>(TransactionsService);
@@ -318,7 +327,7 @@ describe('TransactionsService — fatura de cartão', () => {
     };
 
     const module: TestingModule = await Test.createTestingModule({
-      providers: [TransactionsService, { provide: PrismaService, useValue: prismaMock }, { provide: TransfersService, useValue: transferencias }],
+      providers: [TransactionsService, { provide: PrismaService, useValue: prismaMock }, { provide: TransfersService, useValue: transferencias }, { provide: InvoicePaymentsService, useValue: pagamentosDeFatura() }],
     }).compile();
     service = module.get<TransactionsService>(TransactionsService);
   });
@@ -472,7 +481,7 @@ describe('TransactionsService — previsto × confirmado', () => {
       },
     };
     const modulo: TestingModule = await Test.createTestingModule({
-      providers: [TransactionsService, { provide: PrismaService, useValue: prismaMock }, { provide: TransfersService, useValue: transferencias }],
+      providers: [TransactionsService, { provide: PrismaService, useValue: prismaMock }, { provide: TransfersService, useValue: transferencias }, { provide: InvoicePaymentsService, useValue: pagamentosDeFatura() }],
     }).compile();
     service = modulo.get(TransactionsService);
   });
@@ -642,7 +651,7 @@ describe('TransactionsService — categoria e conta oculta', () => {
         count: jest.fn(async ({ where }: any) => (where.parentId === ALIMENTACAO.id ? 2 : 0)),
       },
     };
-    service = new TransactionsService(prismaMock, transferencias as any);
+    service = new TransactionsService(prismaMock, transferencias as any, pagamentosDeFatura() as any);
   });
 
   it('conta de outro usuário é recusada — e o saldo dela não é tocado', async () => {
@@ -765,7 +774,7 @@ describe('TransactionsService — trocar destino e tipo na edição', () => {
     };
 
     const mod = await Test.createTestingModule({
-      providers: [TransactionsService, { provide: PrismaService, useValue: prismaMock }, { provide: TransfersService, useValue: transferencias }],
+      providers: [TransactionsService, { provide: PrismaService, useValue: prismaMock }, { provide: TransfersService, useValue: transferencias }, { provide: InvoicePaymentsService, useValue: pagamentosDeFatura() }],
     }).compile();
     service = mod.get(TransactionsService);
   });

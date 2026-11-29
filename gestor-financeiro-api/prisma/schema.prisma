@@ -812,6 +812,23 @@ model InvoicePayment {
   bankAccountId String   @map("bank_account_id")
   amount        Decimal  @db.Decimal(14, 2)
   paidAt        DateTime @map("paid_at") @db.Date
+  /// O lote de importação que o criou, quando veio de um extrato. É por ele
+  /// que "Desfazer esta importação" alcança o pagamento: sem isso, desfazer
+  /// doze faturas deixaria doze pagamentos para trás, com o dinheiro fora
+  /// da conta e as faturas marcadas como pagas.
+  importBatchId String?  @map("import_batch_id")
+  importedAt    DateTime? @map("imported_at")
+  /// AS DUAS PEGADAS DO MESMO PAGAMENTO.
+  ///
+  /// Ele aparece em dois lugares no Open Finance: como a linha "pagamento
+  /// de fatura" DENTRO da fatura do cartão, e como o débito no extrato da
+  /// conta que pagou. É o mesmo dinheiro saindo uma vez só.
+  ///
+  /// Guardar os dois ids é o que permite reconhecer a segunda perna quando
+  /// ela chegar — em qualquer ordem — em vez de lançá-la como despesa nova.
+  /// Nulo em pagamento feito à mão, e nulo na perna que ainda não chegou.
+  providerTxIdCartao String? @map("provider_tx_id_cartao")
+  providerTxIdConta  String? @map("provider_tx_id_conta")
   createdAt     DateTime @default(now()) @map("created_at")
   updatedAt     DateTime @updatedAt @map("updated_at")
 
@@ -822,6 +839,11 @@ model InvoicePayment {
 
   @@index([invoiceId])
   @@index([bankAccountId])
+  /// Dois pagamentos não podem carregar o mesmo id do provedor: é a trava
+  /// que segura duas abas importando o mesmo extrato ao mesmo tempo.
+  @@unique([providerTxIdCartao])
+  @@unique([providerTxIdConta])
+  @@index([importBatchId])
   @@map("invoice_payments")
 }
 

@@ -404,6 +404,44 @@ export class ImportTransferDto {
   counterpartyName?: string;
 }
 
+/**
+ * Um pagamento de fatura que veio junto com a importação.
+ *
+ * Importar doze meses de cartão sem isto deixa doze faturas em aberto — uma
+ * dívida de milhares que já foi paga. Pagar uma a uma é o trabalho que esta
+ * linha existe para tirar.
+ */
+export class ImportInvoicePaymentDto {
+  @IsString()
+  @Length(1, 64)
+  creditCardId!: string;
+
+  /** A fatura paga, em AAAA-MM. */
+  @IsString()
+  @Matches(/^\d{4}-(0[1-9]|1[0-2])$/, { message: 'Use o mês da fatura no formato AAAA-MM.' })
+  mes!: string;
+
+  /** De onde saiu o dinheiro. */
+  @IsString()
+  @Length(1, 64)
+  bankAccountId!: string;
+
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @IsPositive({ message: 'O pagamento precisa ser maior que zero.' })
+  amount!: number;
+
+  @IsOptional()
+  @IsDateString({}, { message: 'Use a data no formato AAAA-MM-DD.' })
+  paidAt?: string;
+
+  /** A linha "pagamento de fatura" que veio DENTRO da fatura. É ela que
+   * impede o mesmo pagamento de entrar duas vezes. */
+  @IsOptional()
+  @IsString()
+  @Length(1, 128)
+  providerTxIdCartao?: string;
+}
+
 export class ImportBatchDto {
   /**
    * O id do lote, gerado pelo app. Vem do cliente, e não do servidor, porque
@@ -431,4 +469,13 @@ export class ImportBatchDto {
   @ValidateNested({ each: true })
   @Type(() => ImportTransferDto)
   transferencias?: ImportTransferDto[];
+
+  /* Os pagamentos de fatura do mesmo lote. Sem mínimo, como os outros dois:
+   * a maioria das importações não tem nenhum. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(MAX_LOTE_IMPORTACAO)
+  @ValidateNested({ each: true })
+  @Type(() => ImportInvoicePaymentDto)
+  pagamentos?: ImportInvoicePaymentDto[];
 }

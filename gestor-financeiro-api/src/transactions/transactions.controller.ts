@@ -94,9 +94,10 @@ export class TransactionsController {
   importar(@Req() req: any, @Body() dto: ImportBatchDto) {
     const itens = dto.items || [];
     const transferencias = dto.transferencias || [];
+    const pagamentos = dto.pagamentos || [];
     /* Nenhum dos dois lados: não é importação, é pedido vazio. Deixar passar
      * criaria um lote que existe no botão Desfazer e não desfaz nada. */
-    if (!itens.length && !transferencias.length) {
+    if (!itens.length && !transferencias.length && !pagamentos.length) {
       throw new BadRequestException('A importação não trouxe nenhuma linha.');
     }
     return this.transactionsService.criarEmLote(
@@ -104,6 +105,7 @@ export class TransactionsController {
       dto.batchId,
       itens.map(linhaDoExtrato),
       transferencias,
+      pagamentos,
     );
   }
 
